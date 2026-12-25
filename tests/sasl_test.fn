@@ -1,0 +1,177 @@
+package sasl
+
+import octets
+import scram
+import std.text
+import vec
+
+fn names(first String, second String, third String) vec.Vec<String> {
+    var out = vec.New<String>()
+    out.Push(text.Copy(first))
+    out.Push(text.Copy(second))
+    out.Push(text.Copy(third))
+    out
+}
+
+fn secure() Line {
+    Line { IsSecure = true Certificate = octets.New() }
+}
+
+fn clear() Line {
+    Line { IsSecure = false Certificate = octets.New() }
+}
+
+fn chosen(offered vec.Vec<String>, identity Identity, line Line) String {
+    match Choose(offered, identity, line) {
+        Ok(login): text.Copy(login.Name)
+        Err(reason): reason
+    }
+}
+
+fn firstOf(name String, identity Identity) octets.Octets {
+    const found = Choose(names(name, "", ""), identity, secure())
+    const login = found else reason {
+        panic(reason)
+    }
+    var known = login
+    const out = known.Start() else {
+        panic("nothing to say")
+    }
+    known.Finish() else reason {
+        panic(reason)
+    }
+    out
+}
+
+test "the example of RFC 4616" {
+    var tim = WithPassword("tim", "tanstaaftanstaaf")
+    const words = octets.FromHex("0074696d0074616e737461616674616e7374616166")
+    const wanted = words else {
+        panic("hex")
+    }
+    expect(firstOf("PLAIN", tim).Equal(wanted))
+    tim.As = "Ursel"
+    expect(firstOf("plain", tim).Len() == wanted.Len() + 5)
+}
+
+test "the example of RFC 2195" {
+    const tim = WithPassword("tim", "tanstaaftanstaaf")
+    const found = Choose(names("CRAM-MD5", "PLAIN", ""), tim, clear())
+    const login = found else reason {
+        panic(reason)
+    }
+    var known = login
+    expect(known.Start().IsNone())
+    const asked = "<1896.697170952@postoffice.reston.mci.net>"
+    const answer = known.Answer(octets.FromText(asked)) else reason {
+        panic(reason)
+    }
+    expect(textOf(answer) == "tim b913a602c7eda7a495b4e6e7334d3890")
+}
+
+test "tokens" {
+    const some = WithToken("a,b=c", "abc")
+    const bearer = firstOf("OAUTHBEARER", some)
+    const start = octets.FromText("n,a=a=2Cb=3Dc,")
+    expect(bearer.Holds(start, 0))
+    const rest = bearer.Part(start.Len(), bearer.Len())
+    expect(rest.Hex() == "01617574683d42656172657220616263" + "0101")
+    const user = WithToken("u@example.com", "abc")
+    const token = "dXNlcj11QGV4YW1wbGUuY29tAWF1dGg9QmVhcmVyIGFiYwEB"
+    expect(Pack(firstOf("XOAUTH2", user)) == token)
+    const none = chosen(names("PLAIN", "", ""), user, secure())
+    expect(none == "the server takes no tokens")
+    expect(chosen(names("XOAUTH2", "", ""), user, clear()) == open())
+}
+
+test "the safest way" {
+    const anna = WithPassword("anna", "secret")
+    const all = names("PLAIN", "SCRAM-SHA-1", "scram-sha-256")
+    expect(chosen(all, anna, clear()) == "SCRAM-SHA-256")
+    const few = names("LOGIN", "PLAIN", "X")
+    expect(chosen(few, anna, secure()) == "PLAIN")
+    expect(chosen(few, anna, clear()) == open())
+    const bound = names("SCRAM-SHA-256-PLUS", "SCRAM-SHA-256", "")
+    expect(chosen(bound, anna, secure()) == "SCRAM-SHA-256")
+    expect(chosen(names("X", "", ""), anna, secure()) != "X")
+    const cut = octets.FromHex("6100") else {
+        panic("hex")
+    }
+    const zero = WithPassword(textOf(cut), "b")
+    expect(chosen(few, zero, secure()) != "PLAIN")
+}
+
+test "a login in two steps" {
+    const anna = WithPassword("anna", "secret")
+    const login = Choose(names("LOGIN", "", ""), anna, secure()) else reason {
+        panic(reason)
+    }
+    var known = login
+    expect(known.Start().IsNone())
+    const user = known.Answer(octets.FromText("User Name")) else reason {
+        panic(reason)
+    }
+    const password = known.Answer(octets.FromText("Password")) else reason {
+        panic(reason)
+    }
+    expect(textOf(user) == "anna")
+    expect(textOf(password) == "secret")
+    match known.Answer(octets.New()) {
+        Ok(words): panic("too much")
+        Err(reason): {}
+    }
+}
+
+fn asText(data octets.Octets) String {
+    textOf(data)
+}
+
+fn isIn(password String) bool {
+    const anna = WithPassword("anna", "secret")
+    const offered = names("SCRAM-SHA-256", "", "")
+    const login = Choose(offered, anna, clear()) else reason {
+        panic(reason)
+    }
+    var known = login
+    const first = known.Start() else {
+        panic("nothing to say")
+    }
+    const begun = scram.Start(asText(first), .None) else reason {
+        panic(reason)
+    }
+    var server = begun
+    const secret = scram.NewSecret(.SHA256, password, 4096)
+    const asked = octets.FromText(server.Challenge(secret))
+    const answer = known.Answer(asked) else reason {
+        panic(reason)
+    }
+    // The server has shown nothing yet.
+    match known.Finish() {
+        Ok: panic("too early")
+        Err(reason): {}
+    }
+    const proof = server.Finish(secret, asText(answer)) else reason {
+        return false
+    }
+    const last = known.Answer(octets.FromText(proof)) else reason {
+        panic(reason)
+    }
+    expect(last.IsEmpty())
+    known.Finish() else reason {
+        panic(reason)
+    }
+    true
+}
+
+test "both sides prove that they know the password" {
+    expect(isIn("secret"))
+    expect(!isIn("other"))
+}
+
+test "words are packed" {
+    const data = Unpack("AQ==") else {
+        panic("base64")
+    }
+    expect(data.Equal(oneByte(1)))
+    expect(Unpack("?").IsNone())
+}

@@ -1,0 +1,13 @@
+format foundation.package/v1
+name sasl
+version 0.1.0
+language 2
+fcs strict
+source src
+test_source tests
+dependency basex ^0.1.0 registry foundation
+dependency kdf ^0.1.0 registry foundation
+dependency md5 ^0.1.0 registry foundation
+dependency octets ^0.1.2 registry foundation
+dependency scram ^0.1.0 registry foundation
+dependency vec ^0.1.2 registry foundation

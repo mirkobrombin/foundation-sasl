@@ -1,0 +1,383 @@
+package sasl
+
+import basex
+import kdf
+import md5
+import octets
+import scram
+import std.text
+import vec
+
+// Who wants to log in.
+struct Identity {
+    // Holds the name of the user.
+    User String
+    // Holds the password, or nothing.
+    Password String
+    // Holds a token from OAuth, or nothing. With it, there is no need for a
+    // password.
+    Token String
+    // Holds the user to act for, or nothing to act for oneself.
+    As String
+
+    // Returns another one with the same contents.
+    fn Copy(self) Identity {
+        Identity {
+            User = text.Copy(self.User)
+            Password = text.Copy(self.Password)
+            Token = text.Copy(self.Token)
+            As = text.Copy(self.As)
+        }
+    }
+}
+
+// Makes an identity with a password.
+fn WithPassword(user String, password String) Identity {
+    Identity {
+        User = text.Copy(user)
+        Password = text.Copy(password)
+        Token = ""
+        As = ""
+    }
+}
+
+// Makes an identity with a token from OAuth.
+fn WithToken(user String, token String) Identity {
+    Identity {
+        User = text.Copy(user)
+        Password = ""
+        Token = text.Copy(token)
+        As = ""
+    }
+}
+
+// What is known about the connection.
+struct Line {
+    // Tells that nobody can listen, as with TLS.
+    IsSecure bool
+    // Holds the certificate of the server in DER, or nothing. With it, some
+    // ways to log in notice somebody in between.
+    Certificate octets.Octets
+}
+
+enum way {
+    Scram(isBound bool)
+    Plain
+    Login
+    Digest
+    Bearer
+    Token
+}
+
+// One login, step by step. The server and the client take turns; how their
+// words are packed depends on the protocol around it.
+struct Login {
+    // Holds the name of the way that was chosen, such as `SCRAM-SHA-256`.
+    Name String
+    way way
+    identity Identity
+    scram Option<scram.Client>
+    // Counts the answers of the client.
+    step u64
+    isProven bool
+
+    // Returns what to say first, or nothing when the server has to begin.
+    fn Start(&self) Option<octets.Octets> {
+        match self.way {
+            Plain: .Some(plainWords(self.identity))
+            Bearer: .Some(bearerWords(self.identity))
+            Token: .Some(tokenWords(self.identity))
+            Scram(isBound): .Some(self.firstScram())
+            _: .None
+        }
+    }
+
+    // Returns the answer to what the server says.
+    fn Answer(&self, challenge octets.Octets) Result<octets.Octets, String> {
+        self.step += 1
+        match self.way {
+            Login: self.answerLogin()
+            Digest: .Ok(digestWords(self.identity, challenge))
+            Scram(isBound): self.answerScram(challenge)
+            Plain: .Err("the server asks for more than it should")
+            // The server tells why it refuses, and waits for a word.
+            Bearer: .Ok(oneByte(1))
+            Token: .Ok(octets.New())
+        }
+    }
+
+    // Call this when the server lets the client in. It fails when the server
+    // should have shown that it knows the password too, and has not.
+    fn Finish(self) Result<void, String> {
+        if self.isProven return .Ok
+        .Err("the server has not shown that it knows the password")
+    }
+}
+
+methods Login {
+    fn firstScram(&self) octets.Octets {
+        const client = replace self.scram with .None
+        const known = client else {
+            return octets.New()
+        }
+        const words = known.First()
+        self.scram = .Some(known)
+        octets.FromText(words)
+    }
+
+    // The server sends its part of the secret, and later the proof that it
+    // knows the password.
+    fn answerScram(
+        &self,
+        challenge octets.Octets
+    ) Result<octets.Octets, String> {
+        const words = challenge.Text() else {
+            return .Err("the server has sent something else")
+        }
+        const client = replace self.scram with .None
+        const found = client else {
+            return .Err("the server asks for more than it should")
+        }
+        var known = found
+        if self.step > 1 {
+            known.Check(words) else reason {
+                return .Err(reason)
+            }
+            self.isProven = true
+            return .Ok(octets.New())
+        }
+        const answer = known.Answer(words) else reason {
+            return .Err(reason)
+        }
+        self.scram = .Some(known)
+        .Ok(octets.FromText(answer))
+    }
+
+    fn answerLogin(self) Result<octets.Octets, String> {
+        if self.step == 1 return .Ok(octets.FromText(self.identity.User))
+        if self.step == 2 return .Ok(octets.FromText(self.identity.Password))
+        .Err("the server asks for more than it should")
+    }
+}
+
+fn oneByte(value u64) octets.Octets {
+    var out = octets.New()
+    out.Push(value)
+    out
+}
+
+fn plainWords(identity Identity) octets.Octets {
+    var out = octets.FromText(identity.As)
+    out.Push(0)
+    out.AddText(identity.User)
+    out.Push(0)
+    out.AddText(identity.Password)
+    out
+}
+
+// Returns the words of RFC 7628.
+fn bearerWords(identity Identity) octets.Octets {
+    var out = octets.FromText("n,")
+    if identity.User != "" {
+        out.AddText("a=" + quoted(identity.User))
+    }
+    out.AddText(",")
+    out.Push(1)
+    out.AddText("auth=Bearer " + identity.Token)
+    out.Push(1)
+    out.Push(1)
+    out
+}
+
+// Some signs have a meaning in the name, so they are written in another way.
+fn quoted(name String) String {
+    const data = octets.FromText(name)
+    var out = octets.New()
+    var at usize = 0
+    while at < data.Len() {
+        const code = data.At(at)
+        if code == 44 {
+            out.AddText("=2C")
+        } else {
+            if code == 61 {
+                out.AddText("=3D")
+            } else {
+                out.Push(code)
+            }
+        }
+        at += 1
+    }
+    textOf(out)
+}
+
+fn textOf(data octets.Octets) String {
+    const out = data.Text() else {
+        return data.Hex()
+    }
+    out
+}
+
+fn tokenWords(identity Identity) octets.Octets {
+    var out = octets.FromText("user=" + identity.User)
+    out.Push(1)
+    out.AddText("auth=Bearer " + identity.Token)
+    out.Push(1)
+    out.Push(1)
+    out
+}
+
+// Returns the words of CRAM-MD5.
+fn digestWords(
+    identity Identity,
+    challenge octets.Octets
+) octets.Octets {
+    const key = octets.FromText(identity.Password)
+    const sum = octets.FromBytes(md5.Hmac(key.Bytes(), challenge.Bytes()))
+    octets.FromText(identity.User + " " + sum.Hex())
+}
+
+// Chooses the safest way to log in that both sides know. `offered` holds the
+// names that the server gives. Without TLS it never sends the password or a
+// token in the clear; it fails instead.
+fn Choose(
+    offered vec.Vec<String>,
+    identity Identity,
+    line Line
+) Result<Login, String> {
+    if hasBreak(identity) return .Err("the name or the password holds a zero")
+    if identity.Token != "" return chooseToken(offered, identity, line)
+    match chooseScram(offered, identity, line) {
+        Some(login): {
+            return .Ok(login)
+        }
+        None: {}
+    }
+    if line.IsSecure {
+        if has(offered, "PLAIN") return .Ok(login("PLAIN", .Plain, identity))
+        if has(offered, "LOGIN") return .Ok(login("LOGIN", .Login, identity))
+    }
+    if has(offered, "CRAM-MD5") {
+        return .Ok(login("CRAM-MD5", .Digest, identity))
+    }
+    if has(offered, "PLAIN") || has(offered, "LOGIN") return .Err(open())
+    .Err("the server knows no way to log in that this client knows")
+}
+
+fn open() String {
+    "without TLS all could read the password on its way"
+}
+
+fn login(name String, $way way, identity Identity) Login {
+    Login {
+        Name = text.Copy(name)
+        way = way
+        identity = identity.Copy()
+        scram = .None
+        step = 0
+        isProven = true
+    }
+}
+
+fn hasBreak(identity Identity) bool {
+    const all = identity.User + identity.Password + identity.Token
+    octets.FromText(all + identity.As).Find(0, 0).IsSome()
+}
+
+// Capital letters do not matter in the names.
+fn has(offered vec.Vec<String>, name String) bool {
+    const wanted = octets.FromText(name)
+    var out = false
+    offered.Each(fn(at usize, one String) void capture(&out, wanted) {
+        out = out || large(one).Equal(wanted)
+    })
+    out
+}
+
+fn large(words String) octets.Octets {
+    const data = octets.FromText(words)
+    var out = octets.New()
+    var at usize = 0
+    while at < data.Len() {
+        const code = data.At(at)
+        if code >= 97 && code <= 122 {
+            out.Push(code - 32)
+        } else {
+            out.Push(code)
+        }
+        at += 1
+    }
+    out
+}
+
+fn chooseToken(
+    offered vec.Vec<String>,
+    identity Identity,
+    line Line
+) Result<Login, String> {
+    const isNew = has(offered, "OAUTHBEARER")
+    if !isNew && !has(offered, "XOAUTH2") {
+        return .Err("the server takes no tokens")
+    }
+    if !line.IsSecure return .Err(open())
+    if isNew return .Ok(login("OAUTHBEARER", .Bearer, identity))
+    .Ok(login("XOAUTH2", .Token, identity))
+}
+
+fn chooseScram(
+    offered vec.Vec<String>,
+    identity Identity,
+    line Line
+) Option<Login> {
+    // Only for oneself, and without a way to say more.
+    if identity.As != "" return .None
+    const strong = scramWith(offered, identity, line, .SHA512)
+    if strong.IsSome() return strong
+    const usual = scramWith(offered, identity, line, .SHA256)
+    if usual.IsSome() return usual
+    scramWith(offered, identity, line, .SHA1)
+}
+
+fn scramName(digest kdf.Digest) String {
+    match digest {
+        SHA512: "SCRAM-SHA-512"
+        SHA256: "SCRAM-SHA-256"
+        _: "SCRAM-SHA-1"
+    }
+}
+
+fn scramWith(
+    offered vec.Vec<String>,
+    identity Identity,
+    line Line,
+    $digest kdf.Digest
+) Option<Login> {
+    const name = scramName(digest)
+    const canBind = line.IsSecure && !line.Certificate.IsEmpty()
+    const isBound = canBind && has(offered, name + "-PLUS")
+    if !isBound && !has(offered, name) return .None
+    var binding scram.Binding = .None
+    if canBind {
+        binding = .Unoffered
+    }
+    var full = text.Copy(name)
+    if isBound {
+        binding = scram.BindCertificate(line.Certificate)
+        full += "-PLUS"
+    }
+    var out = login(full, .Scram(isBound = isBound), identity)
+    out.isProven = false
+    out.scram = .Some(
+        scram.NewClient(digest, identity.User, identity.Password, binding)
+    )
+    .Some(out)
+}
+
+// Packs words in base64, as most protocols around it want them.
+fn Pack(data octets.Octets) String {
+    basex.Encode(data, .Base64)
+}
+
+// Unpacks words in base64.
+fn Unpack(words String) Option<octets.Octets> {
+    basex.Decode(words, .Base64)
+}
